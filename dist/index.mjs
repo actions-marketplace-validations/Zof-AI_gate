@@ -5,7 +5,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
 // src/cli.ts
-import { parseArgs } from "node:util";
+import { parseArgs as parseArgs2 } from "node:util";
 
 // src/ci/types.ts
 function nonEmpty(value) {
@@ -90,10 +90,16 @@ var bitbucket = {
       pullRequest: githubRepo !== void 0 ? positiveInt(env.BITBUCKET_PR_ID) : void 0,
       runId: nonEmpty(env.BITBUCKET_PIPELINE_UUID),
       runAttempt: void 0,
-      // Steps have no name variable; a rerun step gets a new UUID, so a retry is a new call.
+      // Step UUID identifies the job; native OIDC mode separately reads its run number.
       job: nonEmpty(env.BITBUCKET_STEP_UUID),
       runUrl: fullName !== void 0 && build !== void 0 ? `https://bitbucket.org/${fullName}/pipelines/results/${build}` : void 0,
-      environment: nonEmpty(env.BITBUCKET_DEPLOYMENT_ENVIRONMENT)
+      environment: nonEmpty(env.BITBUCKET_DEPLOYMENT_ENVIRONMENT),
+      bitbucket: {
+        workspaceUuid: nonEmpty(env.BITBUCKET_WORKSPACE_UUID),
+        repositoryUuid: nonEmpty(env.BITBUCKET_REPO_UUID),
+        prId: nonEmpty(env.BITBUCKET_PR_ID),
+        stepRunNumber: nonEmpty(env.BITBUCKET_STEP_RUN_NUMBER)
+      }
     };
   }
 };
@@ -183,7 +189,13 @@ var gitlab = {
       runAttempt: positiveInt(env.CI_JOB_ID),
       job: nonEmpty(env.CI_JOB_NAME),
       runUrl: nonEmpty(env.CI_JOB_URL),
-      environment: nonEmpty(env.CI_ENVIRONMENT_NAME)
+      environment: nonEmpty(env.CI_ENVIRONMENT_NAME),
+      gitlab: {
+        // Sent as the runner sets it; the Control Plane canonicalises it for its own comparisons.
+        base: nonEmpty(env.CI_SERVER_URL),
+        projectId: positiveInt(env.CI_PROJECT_ID),
+        mergeRequestIid: positiveInt(env.CI_MERGE_REQUEST_IID)
+      }
     };
   }
 };
@@ -245,7 +257,21 @@ var SCHEMA_VERSION = 1;
 var GATE_STATES = ["waiting", "final"];
 var GATE_RESULTS = ["waiting", "pass", "fail"];
 var BASES = ["decision", "baseline", "break_glass"];
+var DEPLOY_REFUSAL_CODES = [
+  "repo_not_found",
+  "commit_unknown",
+  "commit_ambiguous",
+  "unknown_environment"
+];
+var UNAVAILABLE_REFUSAL_CODES = [
+  "rate_limited",
+  "unavailable",
+  "policy_lagging",
+  "verification_unavailable"
+];
 var REPO_PATTERN = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+var GITLAB_BASE_PATTERN = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~-]+)*\/?$/;
+var GITLAB_BASE_MAX = 255;
 var COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 var ENVIRONMENT_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
 var PRINTABLE_PATTERN = /^[\x21-\x7e]+$/;
@@ -258,6 +284,7 @@ var REF_MAX = 255;
 var RUN_URL_MAX = 2048;
 var BREAK_GLASS_REASON_MAX = 500;
 var LONG_POLL_MAX_SECONDS = 20;
+var BITBUCKET_UUID_PATTERN = /^(\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/;
 
 // src/answer.ts
 var Invalid = class extends Error {
@@ -310,6 +337,35 @@ function failure(obj) {
   if (!isObject(value)) throw new Invalid("failure is not an object");
   return { code: str(value, "code"), message: str(value, "message") };
 }
+function enforcementOf(value) {
+  return value === "observe" ? "observe" : "enforce";
+}
+function canonicalSubjectUuid(value) {
+  return typeof value === "string" && value.length === 36 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+}
+function canonicalRequestUuid(value) {
+  if (!BITBUCKET_UUID_PATTERN.test(value)) return null;
+  const bare = value.startsWith("{") ? value.slice(1, -1) : value;
+  return bare.length === 36 ? bare.toLowerCase() : null;
+}
+function subjectOf(raw) {
+  if (!isObject(raw)) return null;
+  if (raw.provider === "bitbucket") {
+    const { workspace_uuid, repository_uuid } = raw;
+    if (Object.keys(raw).length !== 3 || !canonicalSubjectUuid(workspace_uuid) || !canonicalSubjectUuid(repository_uuid)) {
+      throw new Invalid("Bitbucket subject must contain exactly canonical UUID identity");
+    }
+    return { provider: "bitbucket", workspace_uuid, repository_uuid };
+  }
+  if (raw.provider !== "gitlab") return null;
+  const { base, project_id, project_path, mr_iid } = raw;
+  if (typeof base !== "string" || typeof project_path !== "string") return null;
+  if (typeof project_id !== "number" || !Number.isSafeInteger(project_id) || project_id < 1) {
+    return null;
+  }
+  if (mr_iid !== null && mr_iid !== void 0 && typeof mr_iid !== "number") return null;
+  return { provider: "gitlab", base, project_id, project_path, mr_iid: mr_iid ?? null };
+}
 function answerFrom(raw) {
   if (!isObject(raw)) throw new Invalid("the answer is not a JSON object");
   if (raw.schema_version !== SCHEMA_VERSION) throw new Invalid("schema_version is not 1");
@@ -343,6 +399,8 @@ function answerFrom(raw) {
     commit_sha: str(raw, "commit_sha"),
     environment: str(raw, "environment"),
     policy_environment: str(raw, "policy_environment"),
+    subject: subjectOf(raw.subject),
+    enforcement: enforcementOf(raw.enforcement),
     state,
     result,
     basis: basisRaw,
@@ -362,6 +420,9 @@ function answerFrom(raw) {
   };
 }
 function checkConsistent(a) {
+  if (a.subject?.provider === "bitbucket" && a.tenant_id !== `bitbucket:workspace:${a.subject.workspace_uuid}`) {
+    throw new Invalid("Bitbucket subject belongs to another tenant");
+  }
   if (a.state === "waiting" !== (a.result === "waiting")) {
     throw new Invalid("state and result disagree");
   }
@@ -386,19 +447,85 @@ function parseAnswer(raw) {
     throw err;
   }
 }
+function canonicalBase(base) {
+  if (!GITLAB_BASE_PATTERN.test(base)) return null;
+  const m = /^https:\/\/([^/:]+)(?::([0-9]+))?(.*?)\/?$/.exec(base);
+  if (m === null) return null;
+  const port = m[2] === void 0 || m[2] === "443" ? "" : `:${m[2]}`;
+  return `https://${(m[1] ?? "").toLowerCase()}${port}${m[3] ?? ""}`;
+}
+function subjectMismatch(answer, request) {
+  if (request.bitbucket != null) {
+    const s2 = answer.subject;
+    if (s2?.provider !== "bitbucket") return "subject";
+    if (s2.workspace_uuid !== canonicalRequestUuid(request.bitbucket.workspace_uuid))
+      return "subject.workspace_uuid";
+    if (s2.repository_uuid !== canonicalRequestUuid(request.bitbucket.repository_uuid))
+      return "subject.repository_uuid";
+    return null;
+  }
+  if (request.gitlab === null) {
+    if (answer.subject !== null) return "subject";
+    return answer.repo.toLowerCase() === (request.repo ?? "").toLowerCase() ? null : "repo";
+  }
+  const s = answer.subject;
+  if (s?.provider !== "gitlab") return "subject";
+  const sent = canonicalBase(request.gitlab.base);
+  if (sent === null || canonicalBase(s.base) !== sent) return "subject.base";
+  if (s.project_id !== request.gitlab.project_id) return "subject.project_id";
+  return null;
+}
 function mismatch(answer, request, gateId) {
   if (gateId !== null && answer.gate_id !== gateId) return "gate_id";
-  if (answer.repo.toLowerCase() !== request.repo.toLowerCase()) return "repo";
+  const subject = subjectMismatch(answer, request);
+  if (subject !== null) return subject;
   if (answer.commit_sha !== request.commit_sha) return "commit_sha";
   if (answer.environment !== request.environment) return "environment";
   if (answer.basis === "break_glass" && request.break_glass_reason === null) return "basis";
   return null;
 }
+function bindingOf(raw) {
+  if (!isObject(raw)) return null;
+  const { repo, gitlab: gitlab2, bitbucket: bitbucket2, commit_sha, environment } = raw;
+  if (typeof commit_sha !== "string" || typeof environment !== "string") return null;
+  if (repo !== void 0 && typeof repo !== "string") return null;
+  let project = null;
+  if (gitlab2 !== void 0) {
+    if (!isObject(gitlab2)) return null;
+    const { base, project_id } = gitlab2;
+    if (typeof base !== "string" || typeof project_id !== "number") return null;
+    project = { base, project_id };
+  }
+  let repository = null;
+  if (bitbucket2 !== void 0) {
+    if (!isObject(bitbucket2) || typeof bitbucket2.workspace_uuid !== "string" || typeof bitbucket2.repository_uuid !== "string")
+      return null;
+    repository = {
+      workspace_uuid: bitbucket2.workspace_uuid,
+      repository_uuid: bitbucket2.repository_uuid
+    };
+  }
+  if (Number(repo !== void 0) + Number(project !== null) + Number(repository !== null) !== 1)
+    return null;
+  return {
+    repo: repo ?? null,
+    gitlab: project,
+    ...repository === null ? {} : { bitbucket: repository },
+    commit_sha,
+    environment
+  };
+}
 function parseError(raw) {
   if (!isObject(raw)) return null;
   const { code, detail } = raw;
   if (typeof code !== "string" || typeof detail !== "string") return null;
-  return { code, detail };
+  const enforcement = raw.enforcement === void 0 ? null : enforcementOf(raw.enforcement);
+  return { code, detail, enforcement, binding: bindingOf(raw.binding) };
+}
+function bindingMatches(binding, request) {
+  if (binding === null) return false;
+  const sameSubject = request.bitbucket != null ? binding.repo === null && binding.gitlab === null && binding.bitbucket?.workspace_uuid === request.bitbucket.workspace_uuid && binding.bitbucket.repository_uuid === request.bitbucket.repository_uuid : binding.bitbucket == null && (request.gitlab === null ? binding.gitlab === null && binding.repo === request.repo : binding.repo === null && binding.gitlab?.base === request.gitlab.base && binding.gitlab.project_id === request.gitlab.project_id);
+  return sameSubject && binding.commit_sha === request.commit_sha && binding.environment === request.environment;
 }
 
 // src/exit.ts
@@ -429,7 +556,21 @@ var BY_CODE = {
   rate_limited: { kind: "retry" },
   unavailable: { kind: "retry" },
   policy_lagging: { kind: "retry" },
-  verification_unavailable: { kind: "retry" }
+  verification_unavailable: { kind: "retry" },
+  // gate.v1 1.5, GitLab ID tokens: who is asking can't be told, so these never read as observed.
+  oidc_invalid: { kind: "exit", exit: Exit.Token },
+  oidc_replayed: { kind: "exit", exit: Exit.Token },
+  oidc_issuer_mismatch: { kind: "exit", exit: Exit.Token },
+  source_disabled: { kind: "exit", exit: Exit.Token },
+  project_not_connected: { kind: "exit", exit: Exit.Usage },
+  project_ambiguous: { kind: "exit", exit: Exit.Usage },
+  claims_mismatch: { kind: "exit", exit: Exit.Usage },
+  ref_mismatch: { kind: "exit", exit: Exit.Usage },
+  bitbucket_oidc_audience_mismatch: { kind: "exit", exit: Exit.Token },
+  bitbucket_oidc_token_reused: { kind: "exit", exit: Exit.Token },
+  bitbucket_oidc_keys_pending: { kind: "retry" },
+  bitbucket_app_token_waiting: { kind: "retry" },
+  repo_not_selected: { kind: "exit", exit: Exit.Usage }
 };
 function isErrorCode(code) {
   return Object.hasOwn(BY_CODE, code);
@@ -454,9 +595,13 @@ var WAITING = {
   evidence: "Waiting for evidence",
   approval: "Waiting for approval"
 };
+function subjectLabel(request) {
+  if (request.bitbucket != null) return `Bitbucket repository ${request.bitbucket.repository_uuid}`;
+  return request.repo ?? `GitLab project ${request.gitlab?.project_id ?? "?"}`;
+}
 function headline(request, ci) {
   const run = `${ci.label} run ${request.pipeline.run_id}`;
-  return `Zof gate: ${request.repo} @ ${request.commit_sha.slice(0, 7)} → ${request.environment} (${run})`;
+  return `Zof gate: ${subjectLabel(request)} @ ${request.commit_sha.slice(0, 7)} → ${request.environment} (${run})`;
 }
 var MAX_REASONS = 10;
 function reasonLines(answer) {
@@ -477,6 +622,22 @@ function waitingLines(answer) {
   const head = WAITING[answer.waiting_for ?? ""] ?? "Waiting";
   const lines = [`${head} · until ${answer.wait_until}`, ...reasonLines(answer)];
   if (answer.approve_url !== null) lines.push(`Approve: ${answer.approve_url}`);
+  return lines;
+}
+var OBSERVE_HEADLINE = "Zof would block this deploy (observe mode). The deploy goes on.";
+var UNCHECKED_HEADLINE = "Zof couldn't check this deploy (observe mode). The deploy goes on.";
+var OBSERVE_NOTE = "Observe mode: Zof reports and never blocks. An admin turns on blocking in Zof.";
+function observedLines(answer, message, couldNotCheck = false) {
+  const lines = [couldNotCheck ? UNCHECKED_HEADLINE : OBSERVE_HEADLINE];
+  if (answer !== null && answer.state === "final") {
+    const verdict = answer.verdict === null ? "" : ` The deploy decision is ${answer.verdict.toUpperCase()}.`;
+    lines.push(`${answer.failure?.message ?? "Zof did not allow this deploy."}${verdict}`);
+    lines.push(...reasonLines(answer));
+  } else {
+    lines.push(message);
+  }
+  if (answer?.console_url) lines.push(`See ${answer.console_url}`);
+  lines.push(OBSERVE_NOTE);
   return lines;
 }
 function finalLines(answer, passed) {
@@ -510,15 +671,50 @@ function pick(flag, detected) {
   const f = flag?.trim();
   return f !== void 0 && f !== "" ? f : detected;
 }
-function buildRequest(flags, ci) {
+function subjectOf2(flags, ci, mode) {
+  if (mode === "bitbucket") {
+    const workspace_uuid = ci.bitbucket?.workspaceUuid;
+    const repository_uuid = ci.bitbucket?.repositoryUuid;
+    if (workspace_uuid === void 0 || !BITBUCKET_UUID_PATTERN.test(workspace_uuid))
+      return { ok: false, error: "BITBUCKET_WORKSPACE_UUID must be the workspace UUID." };
+    if (repository_uuid === void 0 || !BITBUCKET_UUID_PATTERN.test(repository_uuid))
+      return { ok: false, error: "BITBUCKET_REPO_UUID must be the repository UUID." };
+    const pr = ci.bitbucket?.prId;
+    if (pr !== void 0 && positiveInt(pr) === void 0)
+      return { ok: false, error: "BITBUCKET_PR_ID must be a positive pull request number." };
+    return {
+      ok: true,
+      repo: null,
+      gitlab: null,
+      bitbucket: { workspace_uuid, repository_uuid },
+      pullRequest: positiveInt(pr) ?? null
+    };
+  }
+  if (mode === "gitlab") {
+    const base = ci.gitlab?.base;
+    if (base === void 0 || base.length > GITLAB_BASE_MAX || !GITLAB_BASE_PATTERN.test(base)) {
+      return { ok: false, error: "CI_SERVER_URL must be the GitLab server's https URL." };
+    }
+    const projectId = ci.gitlab?.projectId;
+    if (projectId === void 0) {
+      return { ok: false, error: "CI_PROJECT_ID must be the GitLab project's numeric ID." };
+    }
+    const gitlab2 = { base, project_id: projectId };
+    return { ok: true, repo: null, gitlab: gitlab2, pullRequest: ci.gitlab?.mergeRequestIid ?? null };
+  }
+  const repo = pick(flags.repo, ci.repo);
+  if (repo === void 0) return { ok: false, error: "Pass --repo owner/name (the GitHub repo)." };
+  if (!REPO_PATTERN.test(repo)) return { ok: false, error: "--repo must look like owner/name." };
+  return { ok: true, repo, gitlab: null, pullRequest: ci.pullRequest ?? null };
+}
+function buildRequest(flags, ci, mode = "repo") {
   const environment = pick(flags.environment, ci.environment)?.toLowerCase();
   if (environment === void 0) return { ok: false, error: "Pass --environment." };
   if (!ENVIRONMENT_PATTERN.test(environment)) {
     return { ok: false, error: "--environment must be lower-case letters, digits and dashes." };
   }
-  const repo = pick(flags.repo, ci.repo);
-  if (repo === void 0) return { ok: false, error: "Pass --repo owner/name (the GitHub repo)." };
-  if (!REPO_PATTERN.test(repo)) return { ok: false, error: "--repo must look like owner/name." };
+  const subject = subjectOf2(flags, ci, mode);
+  if (!subject.ok) return subject;
   const commit = pick(flags.commit, ci.commit)?.toLowerCase();
   if (commit === void 0) return { ok: false, error: "Pass --commit <40-character SHA>." };
   if (!COMMIT_PATTERN.test(commit)) {
@@ -526,7 +722,7 @@ function buildRequest(flags, ci) {
   }
   const ref = pick(flags.ref, ci.ref) ?? null;
   if (ref !== null && ref.length > REF_MAX) return { ok: false, error: "--ref is too long." };
-  let pullRequest = ci.pullRequest ?? null;
+  let pullRequest = subject.pullRequest;
   if (flags.pr !== void 0) {
     if (!/^[1-9][0-9]{0,9}$/.test(flags.pr.trim())) {
       return { ok: false, error: "--pr must be a pull request number." };
@@ -546,9 +742,14 @@ function buildRequest(flags, ci) {
   if (reason2 !== null && (reason2.trim() === "" || reason2.length > BREAK_GLASS_REASON_MAX)) {
     return { ok: false, error: "--break-glass needs a reason of 1-500 characters." };
   }
+  const stepAttempt = mode === "bitbucket" ? ci.bitbucket?.stepRunNumber : void 0;
+  if (stepAttempt !== void 0 && positiveInt(stepAttempt) === void 0)
+    return { ok: false, error: "BITBUCKET_STEP_RUN_NUMBER must be a positive safe integer." };
   const request = {
     schema_version: SCHEMA_VERSION,
-    repo,
+    repo: subject.repo,
+    gitlab: subject.gitlab,
+    ...subject.bitbucket === void 0 ? {} : { bitbucket: subject.bitbucket },
     commit_sha: commit,
     ref,
     pull_request: pullRequest,
@@ -556,7 +757,7 @@ function buildRequest(flags, ci) {
     pipeline: {
       provider: ci.provider,
       run_id: runId,
-      run_attempt: ci.runAttempt ?? 1,
+      run_attempt: positiveInt(stepAttempt) ?? ci.runAttempt ?? 1,
       job: normaliseJob(ci.job ?? DEFAULT_JOB),
       run_url: runUrl
     },
@@ -565,9 +766,23 @@ function buildRequest(flags, ci) {
   return { ok: true, request, key: idempotencyKey(request) };
 }
 function requestBody(request) {
-  const { ref, pull_request, break_glass_reason, pipeline, ...rest } = request;
+  const {
+    schema_version,
+    repo,
+    gitlab: gitlab2,
+    bitbucket: bitbucket2,
+    ref,
+    pull_request,
+    break_glass_reason,
+    pipeline,
+    ...rest
+  } = request;
   const { run_url, ...pipe } = pipeline;
   return JSON.stringify({
+    schema_version,
+    ...repo === null ? {} : { repo },
+    ...gitlab2 === null ? {} : { gitlab: gitlab2 },
+    ...bitbucket2 == null ? {} : { bitbucket: bitbucket2 },
     ...rest,
     ...ref === null ? {} : { ref },
     ...pull_request === null ? {} : { pull_request },
@@ -614,7 +829,30 @@ var GateClient = class {
   progress;
   deadline;
   gateId = null;
+  // The mode named for this call by a matching answer, or a deploy-level or unavailable refusal
+  // bound to this request (gate.v1 1.5); null until then, and never taken from any other refusal.
+  enforcement = null;
+  // Refused for who is asking or what was sent: blocks in observe too.
+  callerRefused = false;
+  // A native answer that fails validation cannot inherit observe from an earlier poll.
+  invalidNativeAnswer = false;
+  // The last end came from a refusal of the deploy or from Zof being unavailable, not a verdict.
+  notChecked = false;
   async run() {
+    return this.observed(await this.decide());
+  }
+  /**
+   * In observe mode, Zof's verdict, a refusal of the deploy and an outage after the mode was named
+   * let the deploy go on; a refusal of the caller or the request never does.
+   */
+  observed(outcome) {
+    if (this.enforcement !== "observe" || this.callerRefused || this.invalidNativeAnswer || outcome.exit === Exit.Pass) {
+      return { ...outcome, wouldExit: null };
+    }
+    const couldNotCheck = this.notChecked || outcome.exit === Exit.Unavailable;
+    return { ...outcome, exit: Exit.Pass, wouldExit: outcome.exit, couldNotCheck };
+  }
+  async decide() {
     const { request } = this.call;
     if (request.break_glass_reason !== null && (this.call.breakGlassToken === null || request.break_glass_reason.length > BREAK_GLASS_REASON_MAX)) {
       return {
@@ -713,19 +951,32 @@ var GateClient = class {
     }
     const { status } = response;
     if (status === 200 || status === 201 || status === 202) {
-      if (!parsed) return this.end(unavailable(`the answer was not JSON (HTTP ${status})`));
+      if (!parsed) return this.invalidAnswer(`the answer was not JSON (HTTP ${status})`);
       const result = parseAnswer(json);
-      if (!result.ok) return this.end(unavailable(`the answer was not valid: ${result.error}`));
+      if (!result.ok) return this.invalidAnswer(`the answer was not valid: ${result.error}`);
       const expected = status === 201 ? "final" : status === 202 ? "waiting" : result.value.state;
       if (result.value.state !== expected) {
-        return this.end(unavailable(`HTTP ${status} disagrees with the answer's state`));
+        return this.invalidAnswer(`HTTP ${status} disagrees with the answer's state`);
       }
       const wrong = mismatch(result.value, this.call.request, this.gateId);
-      if (wrong !== null) return this.end(unavailable(`the answer's ${wrong} does not match`));
+      if (wrong !== null) return this.invalidAnswer(`the answer's ${wrong} does not match`);
       this.gateId = result.value.gate_id;
+      this.enforcement = result.value.enforcement;
+      this.notChecked = false;
       return { kind: "answer", answer: result.value, retryAfterMs: retryAfter };
     }
     const error = parsed ? parseError(json) : null;
+    if (error !== null && method === "GET" && error.code === "not_found") {
+      return this.end(unavailable("Zof no longer has this gate call"));
+    }
+    const deployLevel = error !== null && DEPLOY_REFUSAL_CODES.includes(error.code);
+    const outage = error !== null && UNAVAILABLE_REFUSAL_CODES.includes(error.code);
+    if (error !== null && !deployLevel && !outage) {
+      this.callerRefused = true;
+    } else if (this.call.request.bitbucket == null && error?.enforcement && bindingMatches(error.binding, this.call.request)) {
+      this.enforcement = error.enforcement;
+    }
+    this.notChecked = deployLevel || outage;
     const disposition = dispositionFor(status, error?.code ?? null);
     if (disposition.kind === "retry") {
       const why = error === null ? `HTTP ${status}` : `${error.code} (HTTP ${status})`;
@@ -738,13 +989,145 @@ var GateClient = class {
       message: `${error.code}: ${error.detail}`
     });
   }
+  invalidAnswer(message) {
+    if (this.call.request.bitbucket != null) this.invalidNativeAnswer = true;
+    return this.end(unavailable(message));
+  }
   end(outcome) {
     return { kind: "end", outcome };
   }
 };
 
+// src/pr.ts
+import { createHash as createHash2 } from "node:crypto";
+import { parseArgs } from "node:util";
+
+// src/pr-protocol.ts
+var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+var SHA = /^[0-9a-f]{40}$/;
+var HASH = /^sha256:[0-9a-f]{64}$/;
+function normalizedUuid(value) {
+  if (value === void 0) return null;
+  const bare = value.startsWith("{") && value.endsWith("}") ? value.slice(1, -1) : value;
+  const normalized = bare.toLowerCase();
+  return UUID2.test(normalized) ? normalized : null;
+}
+function exactObject(value, keys) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+function positive(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+function timestamp(value) {
+  if (typeof value !== "string") return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(
+    value
+  );
+  if (m === null || !Number.isFinite(Date.parse(value))) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return month >= 1 && month <= 12 && day >= 1 && day <= (days[month - 1] ?? 0) && Number(m[4]) <= 23 && Number(m[5]) <= 59 && Number(m[6]) <= 59;
+}
+function requestFromEnvironment(env) {
+  const workspace = normalizedUuid(env.BITBUCKET_WORKSPACE_UUID);
+  const repository = normalizedUuid(env.BITBUCKET_REPO_UUID);
+  const pipeline = normalizedUuid(env.BITBUCKET_PIPELINE_UUID);
+  const step = normalizedUuid(env.BITBUCKET_STEP_UUID);
+  const pr = env.BITBUCKET_PR_ID ?? "";
+  const commit = env.BITBUCKET_COMMIT ?? "";
+  if (workspace === null || repository === null || pipeline === null || step === null || !/^[1-9]\d*$/.test(pr) || !positive(Number(pr)) || !SHA.test(commit))
+    return null;
+  return {
+    schema_version: "bitbucket_pr_gate_request/1",
+    provider: "bitbucket",
+    subject: {
+      workspace_uuid: workspace,
+      repository_uuid: repository,
+      pull_request: Number(pr),
+      commit_sha: commit
+    },
+    pipeline: { pipeline_uuid: pipeline, step_uuid: step }
+  };
+}
+var ANSWER_KEYS = [
+  "schema_version",
+  "provider",
+  "action",
+  "environment",
+  "subject",
+  "pipeline",
+  "change_id",
+  "source_revision",
+  "state",
+  "result",
+  "verdict",
+  "reason",
+  "decision_id",
+  "inputs_hash",
+  "answered_at",
+  "valid_until",
+  "poll_after_seconds",
+  "execution_authorized"
+];
+function parsePrAnswer(value, request, now) {
+  if (!exactObject(value, ANSWER_KEYS) || value.schema_version !== "bitbucket_pr_gate/1" || value.provider !== "bitbucket" || value.action !== "merge" || value.environment !== null || value.execution_authorized !== false || !positive(value.source_revision) || typeof value.change_id !== "string" || !UUID2.test(value.change_id) || !timestamp(value.answered_at) || value.valid_until !== null && !timestamp(value.valid_until))
+    return null;
+  if (!exactObject(value.subject, Object.keys(request.subject)) || !Object.entries(request.subject).every(
+    ([key, item]) => value.subject[key] === item
+  ) || !exactObject(value.pipeline, Object.keys(request.pipeline)) || !Object.entries(request.pipeline).every(
+    ([key, item]) => value.pipeline[key] === item
+  ))
+    return null;
+  const stored = typeof value.decision_id === "string" && value.decision_id.length >= 1 && value.decision_id.length <= 128 && typeof value.inputs_hash === "string" && HASH.test(value.inputs_hash);
+  if (value.state === "final" && value.result === "pass") {
+    if (!stored || value.verdict !== "allow" || value.reason !== "decision_allow" || value.poll_after_seconds !== null || typeof value.valid_until !== "string" || Date.parse(value.valid_until) <= Date.parse(value.answered_at) || Date.parse(value.valid_until) <= now)
+      return null;
+  } else if (value.state === "waiting" && value.result === "waiting" && value.poll_after_seconds === 2) {
+    if (value.verdict === null) {
+      if (value.reason !== "decision_pending" || value.decision_id !== null || value.inputs_hash !== null || value.valid_until !== null)
+        return null;
+    } else if (!stored || !(value.verdict === "require_evidence" && value.reason === "decision_requires_evidence" || value.verdict === "require_approval" && value.reason === "decision_requires_approval"))
+      return null;
+  } else if (value.state === "final" && value.result === "fail" && value.poll_after_seconds === null) {
+    if (!stored || value.reason !== "decision_blocked" || typeof value.verdict !== "string" || !["deny", "limit", "canary", "rollback", "remediate"].includes(value.verdict))
+      return null;
+  } else return null;
+  return value;
+}
+var ERROR_CODES = /* @__PURE__ */ new Set([
+  "unauthorized",
+  "token_expired",
+  "gate_not_enabled",
+  "company_unbound",
+  "oidc_invalid",
+  "oidc_issuer_mismatch",
+  "bitbucket_oidc_audience_mismatch",
+  "bitbucket_oidc_token_reused",
+  "bitbucket_oidc_keys_pending",
+  "source_disabled",
+  "repo_not_selected",
+  "claims_mismatch",
+  "commit_unknown",
+  "commit_ambiguous",
+  "idempotency_conflict",
+  "payload_too_large",
+  "idempotency_key_required",
+  "invalid_body",
+  "rate_limited",
+  "unavailable",
+  "policy_lagging",
+  "verification_unavailable"
+]);
+function parsePrError(value) {
+  return exactObject(value, ["schema_version", "code"]) && value.schema_version === "bitbucket_pr_gate_error/1" && typeof value.code === "string" && ERROR_CODES.has(value.code) ? value.code : null;
+}
+
 // src/redact.ts
 var ZOF_TOKEN = /(zgt|zbg|zdt|zct)_[A-Za-z0-9_-]+/g;
+var JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 var BEARER = /(bearer)\s+[^\s"',;]+/gi;
 var ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g;
 var CONTROL = /[\x00-\x1f\x7f]/g;
@@ -756,7 +1139,7 @@ function redact(text, secrets = []) {
       out = out.split(secret).join("***");
     }
   }
-  return out.replace(ZOF_TOKEN, "$1_***").replace(BEARER, "$1 ***");
+  return out.replace(ZOF_TOKEN, "$1_***").replace(JWT, "eyJ***").replace(BEARER, "$1 ***");
 }
 function sanitizeLine(text) {
   const flat = text.replace(ANSI, "").replace(CONTROL, " ");
@@ -773,13 +1156,217 @@ function createLogger(write2, secrets) {
 }
 
 // src/version.ts
-var VERSION = "1.0.2";
+var VERSION = "1.3.0";
+
+// src/pr.ts
+var PR_USAGE = `Usage: zof-gate pr [--max-wait <seconds>] [--no-wait] [--json] [--api-url <https-url>]
+
+Checks the current Bitbucket pull request MERGE decision. Only a current policy pass exits 0.
+Uses BITBUCKET_STEP_OIDC_TOKEN and workspace/repository/pipeline/step UUIDs, PR ID and commit from Pipelines.
+No deployment environment, merge execution, break-glass or observe-mode override.
+Wait defaults to 60 seconds, bounded 1-300. Existing zof-gate deployment commands are unchanged.`;
+var RESPONSE_MAX = 16384;
+async function boundedText(response) {
+  const length = response.headers.get("Content-Length");
+  if (length !== null && /^\d+$/.test(length) && Number(length) > RESPONSE_MAX) {
+    void response.body?.cancel().catch(() => {
+    });
+    throw new Error("oversized");
+  }
+  if (response.body === void 0 || response.body === null) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > RESPONSE_MAX) throw new Error("oversized");
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (; ; ) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > RESPONSE_MAX) {
+        void reader.cancel().catch(() => {
+        });
+        throw new Error("oversized");
+      }
+      chunks.push(chunk.value);
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  } finally {
+    reader.releaseLock();
+  }
+}
+function apiOrigin(value) {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.search || url.hash) return null;
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if (url.protocol !== "https:" && !(local && url.protocol === "http:")) return null;
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+function parsePrArgs(argv) {
+  return parseArgs({
+    args: [...argv],
+    strict: true,
+    allowPositionals: false,
+    options: {
+      help: { type: "boolean" },
+      json: { type: "boolean" },
+      "no-wait": { type: "boolean" },
+      "max-wait": { type: "string" },
+      "api-url": { type: "string" }
+    }
+  });
+}
+async function runPr(argv, env, io, deps) {
+  const token = env.BITBUCKET_STEP_OIDC_TOKEN ?? "";
+  const secrets = [
+    token,
+    env.ZOF_GATE_TOKEN ?? "",
+    env.ZOF_ID_TOKEN ?? "",
+    env.ZOF_BREAK_GLASS_TOKEN ?? ""
+  ];
+  const log = createLogger(io.stderr, secrets);
+  const out = createLogger(io.stdout, secrets);
+  let options;
+  try {
+    options = parsePrArgs(argv).values;
+  } catch {
+    log.line("Invalid PR command arguments. Run zof-gate pr --help.");
+    return Exit.Usage;
+  }
+  if (options.help) {
+    out.line(PR_USAGE);
+    return Exit.Pass;
+  }
+  const seconds = options["max-wait"] ?? "60";
+  const api = apiOrigin(
+    options["api-url"] ?? (env.ZOF_API_URL?.trim() || "https://control.zof.ai")
+  );
+  const request = requestFromEnvironment(env);
+  if (!/^[1-9]\d*$/.test(seconds) || Number(seconds) > 300 || api === null || request === null || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) {
+    log.line("Missing or invalid Bitbucket PR identity, OIDC token, URL or wait limit.");
+    return Exit.Usage;
+  }
+  const body = JSON.stringify(request);
+  const key = `bitbucket-pr:${createHash2("sha256").update(body).digest("hex")}`;
+  const deadline = deps.now() + Number(seconds) * 1e3;
+  let lastExit = Exit.Unavailable;
+  let stopped = false;
+  const totalTimer = setTimeout(() => {
+    stopped = true;
+  }, Number(seconds) * 1e3);
+  try {
+    for (; ; ) {
+      const remaining = deadline - deps.now();
+      if (stopped || remaining <= 0) {
+        log.line(
+          lastExit === Exit.Blocked ? "PR decision is still waiting." : "PR check unavailable."
+        );
+        return lastExit;
+      }
+      const controller = new AbortController();
+      let timer;
+      let response;
+      let raw;
+      try {
+        const operation = async () => {
+          const reply = await deps.fetch(`${api}/v1/gate/pr-checks`, {
+            method: "POST",
+            redirect: "error",
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/json",
+              "Content-Type": "application/json",
+              "Idempotency-Key": key,
+              "User-Agent": `zof-gate/${VERSION}`
+            },
+            body
+          });
+          return { response: reply, text: await boundedText(reply) };
+        };
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(
+            () => {
+              controller.abort();
+              reject(new Error("timeout"));
+            },
+            Math.min(1e4, remaining)
+          );
+        });
+        const received = await Promise.race([operation(), timeout]);
+        response = received.response;
+        raw = JSON.parse(received.text);
+      } catch {
+        controller.abort();
+        log.line("PR check unavailable: invalid response or request did not complete.");
+        return Exit.Unavailable;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (stopped || deps.now() >= deadline) return Exit.Unavailable;
+      let waitMs = 2e3;
+      if (response.status === 200) {
+        const answer = parsePrAnswer(raw, request, deps.now());
+        if (answer === null) {
+          log.line("PR check unavailable: invalid or expired answer.");
+          return Exit.Unavailable;
+        }
+        if (answer.state === "final" || options["no-wait"]) {
+          if (options.json) out.line(JSON.stringify(answer));
+          else
+            out.line(
+              answer.result === "pass" ? "PR policy passed. No merge or deployment was executed." : `PR policy: ${answer.reason}.`
+            );
+          return answer.result === "pass" ? Exit.Pass : Exit.Blocked;
+        }
+        lastExit = Exit.Blocked;
+      } else {
+        const code = parsePrError(raw);
+        if (code === null) {
+          log.line("PR check unavailable: invalid error response.");
+          return Exit.Unavailable;
+        }
+        if (response.status === 429 || response.status >= 500 && response.status <= 599) {
+          lastExit = Exit.Unavailable;
+          waitMs = Math.max(
+            2e3,
+            retryAfterMs(response.headers.get("Retry-After"), deps.now()) ?? 0
+          );
+        } else {
+          log.line(`PR check refused: ${code}.`);
+          if (response.status === 401 || response.status === 403) return Exit.Token;
+          if ([404, 409, 413, 422].includes(response.status))
+            return code === "commit_unknown" ? Exit.Blocked : Exit.Usage;
+          return Exit.Unavailable;
+        }
+      }
+      const left = deadline - deps.now();
+      if (waitMs >= left) {
+        log.line(
+          lastExit === Exit.Blocked ? "PR decision is still waiting." : "PR check unavailable."
+        );
+        return lastExit;
+      }
+      await deps.sleep(waitMs);
+    }
+  } finally {
+    clearTimeout(totalTimer);
+  }
+}
 
 // src/cli.ts
 var DEFAULT_MAX_WAIT_MINUTES = 10;
 var MAX_WAIT_MINUTES = 60;
 var TOKEN_SHAPE = /^zgt_[A-Za-z0-9_-]+$/;
 var BREAK_GLASS_SHAPE = /^zbg_[A-Za-z0-9_-]+$/;
+var ID_TOKEN_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 var LOCAL_HOSTS = /* @__PURE__ */ new Set(["localhost", "127.0.0.1", "[::1]"]);
 var DEFAULT_API_URL = "https://control.zof.ai";
 var USAGE = `Usage: zof-gate --environment <name> [options]
@@ -788,7 +1375,7 @@ Asks Zof whether this commit may deploy to this environment. Exit 0 only on a pa
 
 Options:
   --environment <name>   target environment (required unless the CI provides one)
-  --repo <owner/name>    the GitHub repo (required outside GitHub Actions)
+  --repo <owner/name>    the GitHub repo (omit for native GitLab or Bitbucket)
   --commit <sha>         the full commit SHA
   --ref <ref>            the git ref, display only
   --pr <number>          pick a pull request when two share the commit
@@ -800,7 +1387,10 @@ Options:
   --json                 print the final answer as one JSON line on stdout
   --api-url <url>        the Control Plane URL (or ZOF_API_URL; default ${DEFAULT_API_URL})
 
-Environment: ZOF_GATE_TOKEN (required), ZOF_BREAK_GLASS_TOKEN, ZOF_API_URL.
+Environment: ZOF_GATE_TOKEN (required with --repo), ZOF_ID_TOKEN (GitLab CI id_tokens: gates
+the GitLab project itself), ZOF_BREAK_GLASS_TOKEN, ZOF_API_URL.
+BITBUCKET_STEP_OIDC_TOKEN selects unreleased native Bitbucket mode without --repo; requires workspace/repo UUIDs.
+The Bitbucket answer reader is implemented; server integration and real runner acceptance remain pending.
 Exit codes: 0 pass, 1 blocked, 2 usage or configuration, 3 Zof unavailable, 4 token.`;
 function apiUrl(value) {
   if (value === void 0 || value.trim() === "") return DEFAULT_API_URL;
@@ -817,7 +1407,15 @@ function apiUrl(value) {
   return url.toString().replace(/\/+$/, "");
 }
 async function main(argv, env, io, deps) {
-  const secrets = [env.ZOF_GATE_TOKEN ?? "", env.ZOF_BREAK_GLASS_TOKEN ?? ""];
+  if (argv[0] === "pr") return runPr(argv.slice(1), env, io, deps);
+  const secrets = [
+    env.ZOF_GATE_TOKEN ?? "",
+    env.ZOF_ID_TOKEN ?? "",
+    env.BITBUCKET_STEP_OIDC_TOKEN ?? "",
+    env.BITBUCKET_STEP_OIDC_TOKEN?.trim() ?? "",
+    env.ZOF_ID_TOKEN?.trim() ?? "",
+    env.ZOF_BREAK_GLASS_TOKEN ?? ""
+  ];
   let log = createLogger(io.stdout, secrets);
   let args;
   try {
@@ -854,14 +1452,46 @@ async function main(argv, env, io, deps) {
       return Exit.Token;
     }
   }
-  const token = env.ZOF_GATE_TOKEN?.trim() ?? "";
-  if (token === "") {
-    log.line("ZOF_GATE_TOKEN is not set.");
+  const ci = detectCi(env, io);
+  const idToken = env.ZOF_ID_TOKEN?.trim() ?? "";
+  const bitbucketToken = env.BITBUCKET_STEP_OIDC_TOKEN?.trim() ?? "";
+  const native = (v.repo ?? "").trim() === "";
+  if (native && idToken !== "" && bitbucketToken !== "") {
+    log.line("Set only the ID token for this CI provider.");
     return Exit.Usage;
   }
-  if (!TOKEN_SHAPE.test(token)) {
-    log.line("ZOF_GATE_TOKEN is not a Zof pipeline token (zgt_…).");
-    return Exit.Token;
+  const mode = !native ? "repo" : bitbucketToken !== "" ? "bitbucket" : idToken !== "" ? "gitlab" : "repo";
+  let token;
+  if (mode === "bitbucket") {
+    if (ci.provider !== "bitbucket") {
+      log.line("BITBUCKET_STEP_OIDC_TOKEN works only in Bitbucket Pipelines.");
+      return Exit.Usage;
+    }
+    if (!ID_TOKEN_SHAPE.test(bitbucketToken)) {
+      log.line("BITBUCKET_STEP_OIDC_TOKEN is not a Pipelines ID token (JWT).");
+      return Exit.Token;
+    }
+    token = bitbucketToken;
+  } else if (mode === "gitlab") {
+    if (ci.provider !== "gitlab_ci") {
+      log.line("ZOF_ID_TOKEN works only in GitLab CI; elsewhere use ZOF_GATE_TOKEN and --repo.");
+      return Exit.Usage;
+    }
+    if (!ID_TOKEN_SHAPE.test(idToken)) {
+      log.line("ZOF_ID_TOKEN is not a GitLab ID token (a JWT from the job's id_tokens).");
+      return Exit.Token;
+    }
+    token = idToken;
+  } else {
+    token = env.ZOF_GATE_TOKEN?.trim() ?? "";
+    if (token === "") {
+      log.line("ZOF_GATE_TOKEN is not set.");
+      return Exit.Usage;
+    }
+    if (!TOKEN_SHAPE.test(token)) {
+      log.line("ZOF_GATE_TOKEN is not a Zof pipeline token (zgt_…).");
+      return Exit.Token;
+    }
   }
   const flagUrl = v["api-url"];
   const url = apiUrl(flagUrl !== void 0 && flagUrl.trim() !== "" ? flagUrl : env.ZOF_API_URL);
@@ -878,7 +1508,6 @@ async function main(argv, env, io, deps) {
     }
     maxWaitMinutes = Number(m);
   }
-  const ci = detectCi(env, io);
   const built = buildRequest(
     {
       environment: v.environment,
@@ -890,7 +1519,8 @@ async function main(argv, env, io, deps) {
       runUrl: v["run-url"],
       breakGlassReason
     },
-    ci
+    ci,
+    mode
   );
   if (!built.ok) {
     log.line(`zof-gate: ${built.error}`);
@@ -925,20 +1555,33 @@ async function main(argv, env, io, deps) {
     }
   );
   const outcome = await client.run();
-  if (outcome.answer !== null && outcome.answer.state === "final" && outcome.exit !== Exit.Unavailable) {
+  const wouldExit = outcome.wouldExit ?? null;
+  const couldNotCheck = wouldExit !== null && outcome.couldNotCheck === true;
+  if (wouldExit !== null) {
+    log.line(observedLines(outcome.answer, outcome.message, couldNotCheck).join("\n"));
+  } else if (outcome.answer !== null && outcome.answer.state === "final" && outcome.exit !== Exit.Unavailable) {
     log.line(finalLines(outcome.answer, outcome.exit === Exit.Pass).join("\n"));
+    if (outcome.answer.enforcement === "observe") log.line(OBSERVE_NOTE);
   } else {
     log.line(outcome.exit === Exit.Blocked ? `Blocked: ${outcome.message}` : outcome.message);
     if (outcome.answer?.console_url) log.line(`See ${outcome.answer.console_url}`);
   }
   if (json && outcome.answer !== null) {
-    createLogger(io.stdout, secrets).line(JSON.stringify(outcome.answer));
+    const { subject, ...rest } = outcome.answer;
+    const printed = subject === null ? rest : outcome.answer;
+    createLogger(io.stdout, secrets).line(JSON.stringify(printed));
   }
-  io.outcome?.({ exit: outcome.exit, request: built.request, answer: outcome.answer });
+  io.outcome?.({
+    exit: outcome.exit,
+    request: built.request,
+    answer: outcome.answer,
+    wouldExit,
+    couldNotCheck
+  });
   return outcome.exit;
 }
 function parse(argv) {
-  return parseArgs({
+  return parseArgs2({
     args: [...argv],
     strict: true,
     allowPositionals: false,
@@ -991,14 +1634,26 @@ function input(env, name) {
 function markdown(text, secrets) {
   return redact(sanitizeLine(text), secrets).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_[\]()|#!~{}+-]/g, "\\$&");
 }
+var OBSERVED_TITLE = "Zof would block this deploy (observe mode)";
+var OBSERVED_ANNOTATION = "Observe mode: Zof would block this deploy. It went on. See the job summary.";
+var UNCHECKED_TITLE = "Zof couldn't check this deploy (observe mode)";
+var UNCHECKED_ANNOTATION = "Observe mode: Zof couldn't check this deploy. It went on. See the job summary.";
 function summary(exit, result, secrets) {
-  const lines = [`## Zof gate: ${TITLE[exit]}`, ""];
+  const observed = result?.wouldExit ?? null;
+  const title = result?.couldNotCheck ? UNCHECKED_TITLE : OBSERVED_TITLE;
+  const lines = [`## ${observed === null ? `Zof gate: ${TITLE[exit]}` : title}`, ""];
+  if (observed !== null) {
+    lines.push(
+      "Observe mode: Zof reports and never blocks. An admin turns on blocking in Zof.",
+      ""
+    );
+  }
   if (result !== null) {
     const { request, answer } = result;
     lines.push(
       "| | |",
       "| --- | --- |",
-      `| Repo | \`${request.repo}\` |`,
+      `| Repo | \`${subjectLabel(request)}\` |`,
       `| Commit | \`${request.commit_sha.slice(0, 12)}\` |`,
       `| Environment | \`${request.environment}\` |`
     );
@@ -1006,7 +1661,7 @@ function summary(exit, result, secrets) {
       lines.push(`| Verdict | ${markdown(answer.verdict.toUpperCase(), secrets)} |`);
     lines.push("");
     if (answer?.failure) lines.push(markdown(answer.failure.message, secrets), "");
-    if (answer !== null && exit !== Exit.Pass && answer.reasons.length > 0) {
+    if (answer !== null && (exit !== Exit.Pass || observed !== null) && answer.reasons.length > 0) {
       const shown = answer.reasons.slice(0, MAX_REASONS);
       for (const r of shown) {
         lines.push(`- ${markdown(r.message, secrets)} (${markdown(r.code, secrets)})`);
@@ -1048,12 +1703,18 @@ async function runAction(env, io, deps) {
     deps
   );
   const secrets = [token ?? "", env.ZOF_BREAK_GLASS_TOKEN ?? ""];
-  const annotation = ANNOTATION[exit];
-  if (annotation !== null) io.stdout(`::error title=Zof gate::${annotation}`);
   const report = result;
+  const observed = report?.wouldExit ?? null;
+  const annotation = ANNOTATION[exit];
+  if (observed !== null) {
+    const note = report?.couldNotCheck ? UNCHECKED_ANNOTATION : OBSERVED_ANNOTATION;
+    io.stdout(`::warning title=Zof gate::${note}`);
+  } else if (annotation !== null) io.stdout(`::error title=Zof gate::${annotation}`);
   write(io, env.GITHUB_STEP_SUMMARY, summary(exit, report, secrets));
   const url = report?.answer?.console_url;
-  const outputs = [`result=${RESULT[exit]}`, `exit-code=${exit}`];
+  const outputs = [`result=${RESULT[observed ?? exit]}`, `exit-code=${exit}`];
+  const enforcement = report?.answer?.enforcement ?? (observed !== null ? "observe" : null);
+  if (enforcement !== null) outputs.push(`enforcement=${enforcement}`);
   if (url && SAFE_URL.test(url)) outputs.push(`console-url=${url}`);
   write(io, env.GITHUB_OUTPUT, `${outputs.join("\n")}
 `);

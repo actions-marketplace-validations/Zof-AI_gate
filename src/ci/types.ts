@@ -20,6 +20,20 @@ export interface CiContext {
   job: string | undefined;
   runUrl: string | undefined;
   environment: string | undefined;
+  /** GitLab only: what GitLab-hosted mode sends; each value undefined when the runner didn't set it. */
+  gitlab?: GitlabCi;
+  bitbucket?: {
+    workspaceUuid: string | undefined;
+    repositoryUuid: string | undefined;
+    prId: string | undefined;
+    stepRunNumber: string | undefined;
+  };
+}
+
+export interface GitlabCi {
+  base: string | undefined;
+  projectId: number | undefined;
+  mergeRequestIid: number | undefined;
 }
 
 /** One module per CI provider; add a provider by adding a detector to `DETECTORS`. */
